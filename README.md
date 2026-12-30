@@ -4,6 +4,8 @@ iPhone app that flashes the EPUBs of a [BookOrbit](https://github.com/bookorbit/
 
 It stops for pictures and tables and shows them whole. Long words come in syllables, and numbers keep their units.
 
+Each BookOrbit library has its own shelf; the app shows those that hold an EPUB.
+
 The interface is in German. An early personal project, not connected to BookOrbit.
 
 Not in it: audiobooks, comics, PDFs, notes, statistics.

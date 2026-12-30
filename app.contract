@@ -48,8 +48,15 @@ shape Row
   finished: bool
   saved: bool
 
+shape Collection
+  id: string
+  name: string
+
 shape Shelf
   known: bool
+  // The library shown, and all that hold an EPUB.
+  library: string
+  libraries: Collection[]
   all: number
   started: number
   saved: number
@@ -169,6 +176,10 @@ component App
   state url = ""
   state key = ""
   state scheme = "system" persist
+  state newKey = ""
+  state keying = false
+  // The library whose books are shown; books of different ones never mix.
+  state library = "" persist
   state query = ""
   state kind = "all"
   // The book whose page or reader is open.
@@ -184,10 +195,11 @@ component App
   resource time = exactTime() as shape Time
   resource device = exactPage() as shape Device
   resource status = status() as shape Status else empty()
-  resource shelf = shelf(query, kind, limit) as shape Shelf else empty()
+  resource shelf = shelf(library, query, kind, limit) as shape Shelf else empty()
   resource opened = book(openId) when openId != "" as shape Row[] else empty()
   resource screen = exactViewport() as shape Screen
   mutation linked as shape Reply refreshes status then afterLink
+  mutation rekeyed as shape Reply refreshes status then afterRekey
   mutation unlinked as shape Reply refreshes status, shelf then afterUnlink
   mutation synced as shape Reply refreshes shelf then afterSync
   mutation covers as shape More refreshes shelf then drewCovers
@@ -196,11 +208,12 @@ component App
   mutation finished as shape Reply refreshes shelf, opened
   derive visible = device.visibilityState != "hidden"
   derive linkError = match linked { case some(r) => r.error, case none => "" }
+  derive keyError = match rekeyed { case some(r) => r.error, case none => "" }
   derive fetchError = match fetched { case some(f) => f.error, case none => "" }
 
   task arrive when status.connected and visible
     after(1, sync)
-  task draw when shelf.books.length > 0 key=`${query} ${kind} ${limit} ${shelf.books.length}`
+  task draw when shelf.books.length > 0 key=`${shelf.library} ${query} ${kind} ${limit} ${shelf.books.length}`
     after(400, startCovers)
   task coverStep when drawing and not pending(covers)
     every(50, loadCovers)
@@ -216,7 +229,7 @@ component App
   action startCovers
     drawing = true
   action loadCovers
-    send covers = fetchCovers(query, kind, limit)
+    send covers = fetchCovers(library, query, kind, limit)
   action drewCovers
     drawing = match covers { case some(c) => c.more, case none => false }
   action more
@@ -236,11 +249,28 @@ component App
   action afterLink
     if linkError == ""
       key = ""
+  action editNewKey(v: string)
+    newKey = v
+  action startKeying
+    keying = true
+  action rekey
+    if newKey.trim() != "" and not pending(rekeyed)
+      send rekeyed = changeKey(newKey)
+  action afterRekey
+    if keyError == ""
+      newKey = ""
+      keying = false
+      syncError = ""
+      sync()
   action unlink
     send unlinked = disconnect()
   action afterUnlink
     nav = go(nav, "/")
 
+  action enter(id: string)
+    library = id
+    kind = "all"
+    limit = 60
   action only(k: string)
     kind = k
     limit = 60
@@ -334,6 +364,14 @@ component App
               list id="books" appearance="none" flex=1 min-height=0 refresh=sync refreshing=pending(synced)
                 column id="top" padding="12px 24px 0"
                   Banner(label="Die Bibliothek")
+                  if shelf.libraries.length > 1
+                    scroll overflow-x="auto" overflow-y="hidden" margin="10px -24px 0"
+                      row role="radiogroup" aria-label="Bibliothek" gap=22 padding="0 24px"
+                        for l in shelf.libraries key=l.id
+                          button role="radio" aria-checked=(l.id == shelf.library) aria-label=l.name press=enter(l.id) testId=`library-${l.id}` class=LookBare appearance="none"
+                            height=46 max-width="15rem" flex-shrink=0 display="flex" flex-direction="column" justify-content="center"
+                            text l.name line-clamp=1 font-size="1.0625rem" font-weight=(l.id == shelf.library ? 600 : 400) color=(l.id == shelf.library ? "ink" : "muted")
+                            view height=2 width="100%" margin-top=5 border-radius=1 background-color=(l.id == shelf.library ? "rust" : "transparent") aria-hidden=true
                   row align-items="center" gap=12 height=52 margin-top=18 padding="0 16px" border-radius=12 background-color="card" border="1px solid hairline"
                     image "symbol:search" color="muted" aria-hidden=true
                     input type="search" value=query input=search placeholder="Titel oder Autor" aria-label="Bücher suchen" testId="search"
@@ -342,6 +380,8 @@ component App
                     Chip(label="Alle", count=shelf.all, on=(kind == "all"), id="all", press=only("all"))
                     Chip(label="Angefangen", count=shelf.started, on=(kind == "started"), id="started", press=only("started"))
                     Chip(label="Offline", count=shelf.saved, on=(kind == "saved"), id="saved", press=only("saved"))
+                  if shelf.all > 0 and syncError != "" and not pending(synced)
+                    text syncError testId="sync-error" font-size="0.9375rem" color="rust" padding="10px 0 4px"
                 if shelf.books.length == 0 and (query != "" or (kind != "all" and shelf.all > 0))
                   column padding="48px 24px"
                     text (query != "" ? `Nichts zu „${query.trim()}“` : "Hier ist noch kein Buch.") text-align="center" color="muted" testId="nothing"
@@ -378,7 +418,7 @@ component App
                   if shelf.books.length < shelf.total
                     button press=more testId="more" appearance="none" class=LookBare padding="14px 24px" color="rust"
                       text "Weitere anzeigen"
-                text (fetchError != "" ? fetchError : syncError != "" ? `Offline: ${syncError}` : `${shelf.total} ${shelf.total == 1 ? "EPUB" : "EPUBs"}`) testId="shelf-note"
+                text (fetchError != "" ? fetchError : `${shelf.total} ${shelf.total == 1 ? "EPUB" : "EPUBs"}`) testId="shelf-note"
                   padding="16px 24px 132px" font-size="0.875rem" color="muted" text-align="center"
               row position="absolute" left=20 right=20 bottom="calc(var(--exact-safe-area-inset-bottom) + 4px)" height=70 class=LookDock
                 button aria-current="page" press=home appearance="none" class=LookTab color="rust" testId="open-shelf"
@@ -466,6 +506,17 @@ component App
                 row class=LookSetting
                   text "BookOrbit" flex=1
                   text status.host color="muted" testId="host" line-clamp=1
+                if keying
+                  column gap=10 padding="14px 0 18px" border-top="1px solid hairline"
+                    text "Neuer API-Schlüssel"
+                    input type="password" value=newKey input=editNewKey submit=rekey placeholder="API-Schlüssel" aria-label="Neuer API-Schlüssel" appearance="none"
+                      autocapitalize="none" autocorrect="off" testId="new-key" class=LookField
+                    text (keyError != "" and not pending(rekeyed) ? keyError : "Mit Schreibrecht. Bücher und Lesestand auf dem iPhone bleiben.") testId="key-note"
+                      font-size="0.875rem" color=(keyError != "" and not pending(rekeyed) ? "rust" : "muted")
+                    Seal(label=(pending(rekeyed) ? "Prüft…" : "Übernehmen"), id="rekey", off=(newKey.trim() == "" or pending(rekeyed)), press=rekey)
+                else
+                  button press=startKeying testId="change-key" appearance="none" class=LookSetting background-color="transparent" border-radius=0 color="ink" text-align="left"
+                    text "API-Schlüssel ändern"
                 button commandfor="unlink" command="show-modal" testId="unlink-open" appearance="none" class=LookSetting background-color="transparent" border-radius=0 color="rust" text-align="left"
                   text "Verbindung trennen"
 

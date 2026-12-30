@@ -15,6 +15,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 const LIBRARY: &str = "app:/data/library.json";
+const LIBRARIES: &str = "app:/data/libraries.json";
 const READING: &str = "app:/data/reading.json";
 const BOOKS: &str = "app:/data/books";
 const COVERS: &str = "app:/data/covers";
@@ -45,6 +46,7 @@ pub struct State {
     loaded: bool,
     known: bool,
     books: Vec<Book>,
+    libraries: Vec<Library>,
     reading: Reading,
     covers: BTreeSet<String>,
     failed_covers: BTreeSet<String>,
@@ -88,6 +90,7 @@ impl App {
             return;
         }
         let library = server::read(&self.host, LIBRARY).await;
+        let libraries = server::read(&self.host, LIBRARIES).await;
         let reading = server::read(&self.host, READING).await;
         let covers = server::list(&self.host, COVERS).await;
         let mut state = self.state.borrow_mut();
@@ -99,6 +102,7 @@ impl App {
             state.books = books;
             state.known = true;
         }
+        state.libraries = libraries.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         state.reading = reading.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         state.covers = covers.into_iter().map(|name| format!("{COVERS}/{name}")).collect();
     }
@@ -117,7 +121,25 @@ impl App {
         if server.url.is_empty() || server.key.is_empty() {
             return Err(Fault::NotConnected);
         }
+        self.admit(server).await
+    }
+
+    /// Another key for the same server; everything on the phone stays.
+    pub async fn change_key(&self, key: &str) -> Result<()> {
+        let server = Server { key: key.trim().into(), ..self.server()? };
+        self.admit(server).await
+    }
+
+    /// Takes a server whose key may read and write.
+    async fn admit(&self, server: Server) -> Result<()> {
         server.json::<serde_json::Value>(&self.host, "GET", "/libraries", None).await?;
+        // Writes nothing: BookOrbit checks what the key may do before it looks at the list.
+        let nothing = json!({ "writes": [] });
+        match server.bytes(&self.host, "PUT", "/reading-progress", Some(nothing)).await {
+            Err(Fault::Status(403)) => return Err(Fault::KeyWithoutWriting),
+            Err(Fault::Unreachable) => return Err(Fault::Unreachable),
+            _ => {}
+        }
         let mut state = self.state.borrow_mut();
         state.server = Some(server.clone());
         state.keep = Some(Some(server));
@@ -135,6 +157,7 @@ impl App {
         }
         server::remove_folder(&self.host, COVERS).await;
         server::write(&self.host, LIBRARY, "[]").await?;
+        server::write(&self.host, LIBRARIES, "[]").await?;
         self.store_reading().await
     }
 
@@ -155,21 +178,24 @@ impl App {
         }
     }
 
-    /// The books in progress, newest first, and all of `kind` (`all`, `started`, `saved`) that match `query`, the
+    /// Of the library `wanted`: the books in progress, newest first, and all of `kind` (`all`, `started`, `saved`) that match `query`, the
     /// first `limit` of them, with how many there are.
-    fn shown(&self, query: &str, kind: &str, limit: usize) -> (Vec<Book>, Vec<Book>, usize) {
+    fn shown(&self, wanted: u64, query: &str, kind: &str, limit: usize) -> (Vec<Book>, Vec<Book>, usize) {
         let state = self.state.borrow();
         let query = query.trim().to_lowercase();
+        let library = chosen(&state.libraries, &state.books, wanted);
+        let here = |b: &&Book| library.is_none_or(|l| b.library == l);
         let read_at = |b: &Book| {
             let local = state.reading.positions.get(&b.file).map(|p| p.edited_at.clone()).unwrap_or_default();
             local.max(b.read_at.clone())
         };
-        let mut current: Vec<Book> = state.books.iter().filter(|b| query.is_empty() && state.started(b)).cloned().collect();
+        let mut current: Vec<Book> = state.books.iter().filter(here).filter(|b| query.is_empty() && state.started(b)).cloned().collect();
         current.sort_by_key(|b| std::cmp::Reverse(read_at(b)));
         current.truncate(5);
         let matching: Vec<&Book> = state
             .books
             .iter()
+            .filter(here)
             .filter(|b| match kind {
                 "started" => state.started(b),
                 "saved" => state.saved(b),
@@ -181,15 +207,22 @@ impl App {
         (current, matching.into_iter().take(limit).cloned().collect(), total)
     }
 
-    pub async fn shelf(&self, query: &str, kind: &str, limit: usize) -> Shelf {
+    pub async fn shelf(&self, wanted: u64, query: &str, kind: &str, limit: usize) -> Shelf {
         self.load().await;
-        let (current, books, total) = self.shown(query, kind, limit);
+        let (current, books, total) = self.shown(wanted, query, kind, limit);
         let state = self.state.borrow();
+        let library = chosen(&state.libraries, &state.books, wanted);
+        let here: Vec<&Book> = state.books.iter().filter(|b| library.is_none_or(|l| b.library == l)).collect();
         Shelf {
             known: state.known,
-            all: state.books.len() as f64,
-            started: state.books.iter().filter(|b| state.started(b)).count() as f64,
-            saved: state.books.iter().filter(|b| state.saved(b)).count() as f64,
+            library: library.map(|l| l.to_string()).unwrap_or_default(),
+            libraries: stocked(&state.libraries, &state.books)
+                .into_iter()
+                .map(|l| Collection { id: l.id.to_string(), name: l.name.clone() })
+                .collect(),
+            all: here.len() as f64,
+            started: here.iter().filter(|b| state.started(b)).count() as f64,
+            saved: here.iter().filter(|b| state.saved(b)).count() as f64,
             current: current.iter().map(|b| self.row(b)).collect(),
             books: books.iter().map(|b| self.row(b)).collect(),
             total: total as f64,
@@ -201,13 +234,18 @@ impl App {
         self.book(id).ok().map(|b| self.row(&b))
     }
 
-    /// Sends what was read offline, then fetches the list of books.
+    /// Sends what was read offline and fetches the list of books. A refused write does not keep new books away.
     pub async fn sync(&self) -> Result<()> {
         self.load().await;
         // A session still open here was cut off when the app ended.
         self.state.borrow_mut().reading.sessions.iter_mut().for_each(|s| s.open = false);
-        self.flush().await?;
+        let sent = match self.flush().await {
+            Err(Fault::Unreachable) => return Err(Fault::Unreachable),
+            Err(Fault::Status(403)) => Err(Fault::ReadOnly),
+            sent => sent,
+        };
         let server = self.server()?;
+        let libraries: Vec<Library> = server.json(&self.host, "GET", "/libraries", None).await?;
         let (mut books, mut seen, mut page) = (Vec::new(), 0, 0);
         loop {
             let body = json!({ "pagination": { "page": page, "size": 200 }, "sort": [{ "field": "title", "dir": "asc" }] });
@@ -221,6 +259,7 @@ impl App {
             }
         }
         let text = serde_json::to_string(&books).expect("plain data");
+        let names = serde_json::to_string(&libraries).expect("plain data");
         let folders: BTreeSet<String> = books.iter().map(Book::folder).collect();
         {
             let mut state = self.state.borrow_mut();
@@ -231,9 +270,11 @@ impl App {
             });
             reading.complete.retain(|f| folders.contains(f));
             state.books = books;
+            state.libraries = libraries;
             state.known = true;
         }
         server::write(&self.host, LIBRARY, &text).await?;
+        server::write(&self.host, LIBRARIES, &names).await?;
         self.store_reading().await?;
         for name in server::list(&self.host, BOOKS).await {
             let folder = format!("{BOOKS}/{name}");
@@ -241,14 +282,14 @@ impl App {
                 server::remove_folder(&self.host, &folder).await;
             }
         }
-        Ok(())
+        sent
     }
 
     /// Fetches the next few missing covers of what is on screen; answers whether more are missing.
-    pub async fn fetch_covers(&self, query: &str, kind: &str, limit: usize) -> Result<bool> {
+    pub async fn fetch_covers(&self, library: u64, query: &str, kind: &str, limit: usize) -> Result<bool> {
         self.load().await;
         let server = self.server()?;
-        let (current, books, _) = self.shown(query, kind, limit);
+        let (current, books, _) = self.shown(library, query, kind, limit);
         let missing: Vec<Book> = {
             let state = self.state.borrow();
             current

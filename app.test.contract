@@ -1,9 +1,9 @@
-// A BookOrbit with one small EPUB: a cover without words, two chapters.
+// A BookOrbit with one small EPUB: a cover without words, two chapters. It has no picture: `answer fetch` cannot stand in
+// for a download to a file.
 answer fetch "http://localhost:3917/api/v1/libraries" with 200 []
 answer fetch "http://localhost:3917/api/v1/books/query" with 200 {"items":[{"id":7,"title":"Der kleine Test","authors":["Ada Beispiel"],"files":[{"id":70,"format":"epub","role":"primary","sizeBytes":1000}],"readingProgress":null,"readStatus":null,"hasCover":false,"coverVersion":null},{"id":8,"title":"Nur zum Hören","authors":[],"files":[{"id":80,"format":"m4b","role":"primary","sizeBytes":5}],"readingProgress":null,"readStatus":null,"hasCover":false,"coverVersion":null}],"total":2,"page":0,"size":200}
 answer fetch "http://localhost:3917/api/v1/epub/7/info" with 200 {"spine":[{"href":"cover.xhtml","linear":true},{"href":"a.xhtml","linear":true},{"href":"b.xhtml","linear":true}],"manifest":[{"href":"cover.xhtml","size":0},{"href":"a.xhtml","size":100},{"href":"b.xhtml","size":100}],"toc":{"label":"","children":[{"label":"Erstes Kapitel","href":"a.xhtml"},{"label":"Zweites Kapitel","href":"b.xhtml#zwei"}]}}
-answer fetch "http://localhost:3917/api/v1/epub/7/file/cover.xhtml" with 200 "<html xmlns='http://www.w3.org/1999/xhtml'><body><img src='x.jpg'/></body></html>"
-answer fetch "http://localhost:3917/api/v1/epub/7/file/x.jpg" with 404 {}
+answer fetch "http://localhost:3917/api/v1/epub/7/file/cover.xhtml" with 200 "<html xmlns='http://www.w3.org/1999/xhtml'><body><p></p></body></html>"
 answer fetch "http://localhost:3917/api/v1/epub/7/file/a.xhtml" with 200 "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>Eins zwei drei. Vier Verwandlung sechs.</p></body></html>"
 answer fetch "http://localhost:3917/api/v1/epub/7/file/b.xhtml" with 200 "<html xmlns='http://www.w3.org/1999/xhtml'><body><h2 id='zwei'>Kapitel</h2><p>Ende gut.</p></body></html>"
 answer fetch "http://localhost:3917/api/v1/reading-progress" method GET with 200 {"items":[]}
@@ -92,14 +92,6 @@ test "a book kept offline opens without the server"
   tap "book-7"
   clock settle
   tap "keep-offline"
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
   clock +60
   clock data
   clock +60
@@ -251,29 +243,57 @@ test "books are fetched from the shelf one after the other"
   clock data
   clock +60
   clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
-  clock +60
-  clock data
   expect tree has "kept-7"
   expect tree has "kept-9"
+
+test "libraries stay apart, and a refused position does not keep new books away"
+  answer fetch "http://localhost:3917/api/v1/libraries" with 200 [{"id":2,"name":"Bücher"},{"id":4,"name":"Artikel"}]
+  answer fetch "http://localhost:3917/api/v1/books/query" with 200 {"items":[{"id":7,"libraryId":2,"title":"Der kleine Test","authors":[],"files":[{"id":70,"format":"epub","role":"primary","sizeBytes":9}],"hasCover":false},{"id":9,"libraryId":4,"title":"Ein Artikel","authors":[],"files":[{"id":90,"format":"epub","role":"primary","sizeBytes":9}],"hasCover":false}],"total":2}
+  type "url" "http://localhost:3917"
+  type "key" "bok_test"
+  tap "link"
+  clock data
+  clock +10
+  clock data
+  expect tree has "book-7"
+  expect tree missing "book-9"
+  tap "library-4"
+  clock data
+  expect tree has "book-9"
+  expect tree missing "book-7"
+  tap "library-2"
+  clock data
+  tap "book-7"
+  clock settle
+  answer fetch "http://localhost:3917/api/v1/reading-progress" method PUT with 403 {}
+  tap "start"
+  clock settle
+  clock +10
+  clock data
+  tap "play"
+  clock data
+  clock +300
+  clock +300
+  clock +300
+  clock +300
+  tap "stage"
+  clock data
+  answer fetch "http://localhost:3917/api/v1/books/query" with 200 {"items":[{"id":7,"libraryId":2,"title":"Der kleine Test","authors":[],"files":[{"id":70,"format":"epub","role":"primary","sizeBytes":9}],"hasCover":false},{"id":9,"libraryId":4,"title":"Ein Artikel","authors":[],"files":[{"id":90,"format":"epub","role":"primary","sizeBytes":9}],"hasCover":false},{"id":10,"libraryId":2,"title":"Ganz neu","authors":[],"files":[{"id":100,"format":"epub","role":"primary","sizeBytes":9}],"hasCover":false}],"total":3}
+  reload
+  clock +10
+  clock data
+  expect tree has "book-10"
+  expect text "sync-error" == "Dein API-Schlüssel darf nur lesen. Dein Lesestand bleibt auf dem iPhone."
+  tap "open-settings"
+  clock settle
+  tap "change-key"
+  type "new-key" "bok_nurlesen"
+  tap "rekey"
+  clock data
+  expect text "key-note" == "Dieser Schlüssel darf nur lesen. Leg in BookOrbit einen mit Schreibrecht an."
+  answer fetch "http://localhost:3917/api/v1/reading-progress" method PUT with 200 {"results":[{"status":"saved","progress":null}]}
+  tap "rekey"
+  clock data
+  clock settle
+  expect tree missing "new-key"
+  expect tree missing "sync-error"

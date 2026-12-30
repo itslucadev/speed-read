@@ -14,6 +14,8 @@ pub struct BookPage {
 #[serde(rename_all = "camelCase")]
 pub struct ServerBook {
     id: u64,
+    #[serde(default)]
+    library_id: u64,
     title: Option<String>,
     #[serde(default)]
     authors: Vec<String>,
@@ -44,9 +46,30 @@ struct ReadStatus {
     updated_at: Option<String>,
 }
 
+/// One of BookOrbit's libraries.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Library {
+    pub id: u64,
+    pub name: String,
+}
+
+/// The libraries that hold a book for this app, in the server's order.
+pub fn stocked<'a>(libraries: &'a [Library], books: &[Book]) -> Vec<&'a Library> {
+    libraries.iter().filter(|l| books.iter().any(|b| b.library == l.id)).collect()
+}
+
+/// The library to show: the wanted one, else the first; `None`, for every book, when none is known.
+pub fn chosen(libraries: &[Library], books: &[Book], wanted: u64) -> Option<u64> {
+    let stocked = stocked(libraries, books);
+    stocked.iter().find(|l| l.id == wanted).or(stocked.first()).map(|l| l.id)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Book {
     pub id: u64,
+    /// The library it belongs to; 0 in a list kept by an earlier version.
+    #[serde(default)]
+    pub library: u64,
     pub file: u64,
     /// The file's size: a replaced file is another copy, with other positions.
     pub size: u64,
@@ -91,6 +114,7 @@ impl ServerBook {
         let again = percent > 0.0 && percent < 90.0;
         Some(Book {
             id: self.id,
+            library: self.library_id,
             file: file.id,
             size: file.size_bytes,
             title: self.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Ohne Titel".into()),
@@ -261,6 +285,21 @@ pub fn iso(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn libraries_stay_apart() {
+        let library = |id, name: &str| Library { id, name: name.into() };
+        let libraries = [library(1, "Hörbücher"), library(4, "Artikel"), library(2, "Bücher")];
+        let book = |id: u64, library: u64| -> Book {
+            let book = serde_json::json!({ "id": id, "libraryId": library, "files": [{ "id": id, "format": "epub" }] });
+            serde_json::from_value::<ServerBook>(book).unwrap().into_book().unwrap()
+        };
+        let books = [book(7, 2), book(8, 4)];
+        assert_eq!(stocked(&libraries, &books).iter().map(|l| l.id).collect::<Vec<_>>(), [4, 2]);
+        assert_eq!(chosen(&libraries, &books, 2), Some(2));
+        assert_eq!(chosen(&libraries, &books, 1), Some(4), "a library without EPUBs falls back to the first");
+        assert_eq!(chosen(&[], &books, 2), None);
+    }
 
     #[test]
     fn iso_dates() {

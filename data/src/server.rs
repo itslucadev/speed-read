@@ -17,6 +17,10 @@ pub enum Fault {
     Reply,
     Storage(String),
     NotConnected,
+    /// The key may read but not write.
+    ReadOnly,
+    /// Such a key, offered for connecting.
+    KeyWithoutWriting,
 }
 
 impl std::fmt::Display for Fault {
@@ -29,6 +33,8 @@ impl std::fmt::Display for Fault {
             Fault::Status(status) => write!(f, "BookOrbit meldet Fehler {status}."),
             Fault::Reply => f.write_str("BookOrbit antwortet in einem unbekannten Format."),
             Fault::Storage(why) => write!(f, "Der Speicher meldet: {why}"),
+            Fault::ReadOnly => f.write_str("Dein API-Schlüssel darf nur lesen. Dein Lesestand bleibt auf dem iPhone."),
+            Fault::KeyWithoutWriting => f.write_str("Dieser Schlüssel darf nur lesen. Leg in BookOrbit einen mit Schreibrecht an."),
             Fault::NotConnected => f.write_str("Die App ist nicht mit BookOrbit verbunden."),
         }
     }

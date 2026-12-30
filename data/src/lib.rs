@@ -48,7 +48,7 @@ impl Args<'_> {
         }
     }
 
-    /// Books are named by text in a route.
+    /// Books and libraries are named by text in the view.
     fn book(&self) -> Result<u64, DataError> {
         Ok(self.text(0)?.parse().unwrap_or(0))
     }
@@ -79,10 +79,14 @@ impl SpeedRead {
                 let (url, key) = (a.text(0)?, a.text(1)?);
                 flow!(|app| Ok(reply(app.connect(&url, &key).await).to_value()))
             }
+            "changeKey" => {
+                let key = a.text(0)?;
+                flow!(|app| Ok(reply(app.change_key(&key).await).to_value()))
+            }
             "disconnect" => flow!(|app| Ok(reply(app.disconnect().await).to_value())),
             "shelf" => {
-                let (query, kind, limit) = (a.text(0)?, a.text(1)?, a.number(2)? as usize);
-                flow!(|app| Ok(app.shelf(&query, &kind, limit).await.to_value()))
+                let (library, query, kind, limit) = (a.book()?, a.text(1)?, a.text(2)?, a.number(3)? as usize);
+                flow!(|app| Ok(app.shelf(library, &query, &kind, limit).await.to_value()))
             }
             "book" => {
                 let id = a.book()?;
@@ -90,8 +94,8 @@ impl SpeedRead {
             }
             "sync" => flow!(|app| Ok(reply(app.sync().await).to_value())),
             "fetchCovers" => {
-                let (query, kind, limit) = (a.text(0)?, a.text(1)?, a.number(2)? as usize);
-                flow!(|app| Ok(More { more: app.fetch_covers(&query, &kind, limit).await.unwrap_or(false) }.to_value()))
+                let (library, query, kind, limit) = (a.book()?, a.text(1)?, a.text(2)?, a.number(3)? as usize);
+                flow!(|app| Ok(More { more: app.fetch_covers(library, &query, &kind, limit).await.unwrap_or(false) }.to_value()))
             }
             "fetchArt" => {
                 let id = a.book()?;
