@@ -1,0 +1,58 @@
+{
+  "host": {
+    "ios": {
+      "minimumOS": "17.0",
+      "deviceFamily": [
+        "iphone",
+        "ipad"
+      ],
+      "localNetworking": true
+    }
+  },
+  "deploy": {
+    "store": {
+      "ios": "0"
+    }
+  },
+  "$schema": ".exact/checkout/scripts/app.schema.json",
+  "name": "Speed Read",
+  "short_name": "Speed Read",
+  "id": "dev.lucabecker.speedread",
+  "start_url": "/",
+  "display": "standalone",
+  "app": {
+    "id": "dev.lucabecker.speedread",
+    "name": "Speed Read"
+  },
+  "rust": {
+    "data": {
+      "crate": "speed-read-data",
+      "type": "speed_read_data::SpeedRead"
+    }
+  },
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "assets/icon.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/icon-mono.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "monochrome"
+    }
+  ],
+  "color_scheme_dark": {
+    "icons": [
+      {
+        "src": "assets/icon-dark.png",
+        "sizes": "1024x1024",
+        "type": "image/png",
+        "purpose": "any"
+      }
+    ]
+  }
+}

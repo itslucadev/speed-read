@@ -1,0 +1,1255 @@
+// Speed Read: the books of a BookOrbit server, one word at a time.
+use EmptyState from "exact:content"
+
+font "Cinzel" = "assets/fonts/Cinzel.ttf"
+font "Jost" = "assets/fonts/Jost.ttf"
+font "EB Garamond" = "assets/fonts/EBGaramond.ttf"
+
+keyframes appear
+  from opacity=0
+
+keyframes rise
+  from opacity=0 scale=0.94
+
+routes nav
+  shelf "/"
+    book "/book/:id"
+    settings "/settings"
+    read "/read/:id"
+      contents "/contents/:id"
+
+shape Time
+  epochAtZero: number
+
+shape Device
+  visibilityState: string
+
+shape Screen
+  width: number
+  prefersReducedMotion: bool
+
+shape Status
+  ready: bool
+  connected: bool
+  host: string
+
+shape Reply
+  ok: bool
+  error: string
+
+shape Row
+  id: string
+  title: string
+  author: string
+  cover: string
+  // The cover in full size once it is here, else `cover`.
+  art: string
+  percent: number
+  finished: bool
+  saved: bool
+
+shape Shelf
+  known: bool
+  all: number
+  started: number
+  saved: number
+  current: Row[]
+  books: Row[]
+  total: number
+
+shape More
+  more: bool
+
+shape Fetched
+  book: string
+  error: string
+  done: number
+  total: number
+
+shape Line
+  id: string
+  head: bool
+  cells: string[]
+
+// A picture, or a table when it has lines. Without a path it could not be fetched.
+shape Figure
+  id: string
+  path: string
+  width: number
+  height: number
+  alt: string
+  caption: string
+  columns: number
+  lines: Line[]
+
+// A word split at its focal letter; `beat` is its time relative to the chapter's mean.
+shape Flash
+  section: number
+  index: number
+  // Brackets around the word or the words it stands among.
+  lead: string
+  before: string
+  focal: string
+  after: string
+  trail: string
+  beat: number
+  percent: number
+  // What the reading stops for before this word.
+  figures: Figure[]
+
+shape Page
+  ok: bool
+  error: string
+  book: string
+  title: string
+  words: Flash[]
+  last: bool
+  // What follows the last word of the book.
+  tail: Figure[]
+
+// The words around the one being read, drawn as one path of bars 6 wide.
+shape Wave
+  section: number
+  from: number
+  path: string
+  // How many headings lie in earlier sections, and the word each one in this section begins at.
+  before: number
+  starts: number[]
+  words: Flash[]
+  // About how many words the whole book has.
+  total: number
+
+shape Choice
+  id: string
+  label: string
+  test: string
+
+shape Paragraph
+  id: string
+  index: number
+  before: string
+  word: string
+  after: string
+  here: bool
+  // What stands above it.
+  figures: Figure[]
+
+shape Heading
+  id: string
+  label: string
+  href: string
+  depth: number
+  section: number
+
+fn place(b: Row): string = b.finished ? "Gelesen" : b.percent > 0 ? `${b.percent} %` : ""
+
+fn beat(w: option<Flash>): number = match w { case some(f) => f.beat, case none => 1 }
+
+// The largest size at which the longer side of the word still fits beside the focal letter.
+fn wordSize(w: Flash, width: number, most: number): number = max(13, min(most, min((0.4 * width - 16) / (0.56 * max(1, w.lead.length + w.before.length)), (0.6 * width - 28) / (0.56 * max(1, w.after.length + w.trail.length)))))
+
+fn left(words: number, wpm: number): string = words / wpm >= 60 ? `noch ${floor(words / wpm / 60)} Std ${round(words / wpm) % 60} Min` : `noch ${max(1, round(words / wpm))} Min`
+
+fn near(d: number): number = max(0, 1 - d * d / 9)
+
+fn digit(n: number, place: number): number = floor(n / place) % 10
+
+// How wide a picture is drawn: it fills the page unless that makes it too tall or too coarse.
+fn pictureWidth(f: Figure, width: number): number = min(width, min(f.width * 1.6, 1.3 * width * f.width / max(1, f.height)))
+
+fn stageWidth(screen: number): number = min(592, screen - 48)
+
+component App
+  state wpm = 300 persist
+  state ramp = true persist
+  // While words flash, everything else is gone.
+  state focus = false persist
+  // What a picture or table does to the flashing words: `stop` or `skip`.
+  state pictures = "stop" persist
+  state url = ""
+  state key = ""
+  state scheme = "system" persist
+  state query = ""
+  state kind = "all"
+  // The book whose page or reader is open.
+  state openId = ""
+  state limit = 60
+  state jump = ""
+  // The book whose chapters are being fetched for reading offline.
+  state fetching = ""
+  // The books to fetch after it.
+  state waiting: string[] = []
+  state syncError = ""
+  state drawing = false
+  resource time = exactTime() as shape Time
+  resource device = exactPage() as shape Device
+  resource status = status() as shape Status else empty()
+  resource shelf = shelf(query, kind, limit) as shape Shelf else empty()
+  resource opened = book(openId) when openId != "" as shape Row[] else empty()
+  resource screen = exactViewport() as shape Screen
+  mutation linked as shape Reply refreshes status then afterLink
+  mutation unlinked as shape Reply refreshes status, shelf then afterUnlink
+  mutation synced as shape Reply refreshes shelf then afterSync
+  mutation covers as shape More refreshes shelf then drewCovers
+  mutation art as shape Reply refreshes opened
+  mutation fetched as shape Fetched refreshes shelf, opened then afterFetch
+  mutation finished as shape Reply refreshes shelf, opened
+  derive visible = device.visibilityState != "hidden"
+  derive linkError = match linked { case some(r) => r.error, case none => "" }
+  derive fetchError = match fetched { case some(f) => f.error, case none => "" }
+
+  task arrive when status.connected and visible
+    after(1, sync)
+  task draw when shelf.books.length > 0 key=`${query} ${kind} ${limit} ${shelf.books.length}`
+    after(400, startCovers)
+  task coverStep when drawing and not pending(covers)
+    every(50, loadCovers)
+  task fetchStep when fetching != "" and not pending(fetched)
+    every(50, fetch)
+
+  action sync
+    if not pending(synced)
+      send synced = sync()
+  action afterSync
+    syncError = match synced { case some(r) => r.error, case none => "" }
+    drawing = true
+  action startCovers
+    drawing = true
+  action loadCovers
+    send covers = fetchCovers(query, kind, limit)
+  action drewCovers
+    drawing = match covers { case some(c) => c.more, case none => false }
+  action more
+    if limit < shelf.total
+      limit = limit + 60
+  action search(v: string)
+    query = v
+    limit = 60
+
+  action editUrl(v: string)
+    url = v
+  action editKey(v: string)
+    key = v
+  action link
+    if url.trim() != "" and key.trim() != "" and not pending(linked)
+      send linked = connect(url, key)
+  action afterLink
+    if linkError == ""
+      key = ""
+  action unlink
+    send unlinked = disconnect()
+  action afterUnlink
+    nav = go(nav, "/")
+
+  action only(k: string)
+    kind = k
+    limit = 60
+  action show(id: string)
+    openId = id
+    nav = push(nav, path("book", id))
+    send art = fetchArt(id)
+  action back
+    nav = back(nav)
+  action home
+    scrollIntoView("top", behavior="smooth")
+  action openSettings
+    nav = push(nav, "/settings")
+  action read(id: string)
+    jump = ""
+    openId = id
+    nav = push(nav, path("read", id))
+    waiting = (fetching == "" or fetching == id ? waiting : [fetching].concat(waiting)).filter(w => w != id)
+    fetching = id
+  action leave
+    nav = back(nav)
+    send finished = finish()
+  action openContents
+    nav = push(nav, path("contents", top(nav).params.id))
+  action choose(href: string)
+    jump = href
+    if top(nav).name == "contents"
+      nav = back(nav)
+  action keepOffline(id: string)
+    if fetching == ""
+      fetching = id
+    else if fetching != id and not waiting.includes(id)
+      waiting = waiting.concat([id])
+  action stopFetching(id: string)
+    if fetching == id
+      fetchNextBook()
+    else
+      waiting = waiting.filter(w => w != id)
+  action fetchNextBook
+    fetching = match first(waiting) { case some(w) => w, case none => "" }
+    waiting = waiting.slice(1)
+  action fetch
+    send fetched = fetchNext(fetching)
+  action afterFetch
+    if fetchError != ""
+      fetching = ""
+      waiting = []
+    else if match fetched { case some(f) => f.book == fetching and f.done >= f.total, case none => false }
+      fetchNextBook()
+  action speed(v: number)
+    wpm = v
+  action setPictures(to: string)
+    pictures = to
+  action setRamp(on: bool)
+    ramp = on
+  action paint(to: string)
+    scheme = to
+    if to == "dark"
+      setScheme("dark")
+    else if to == "light"
+      setScheme("light")
+    else
+      setScheme("system")
+  action setFocus(on: bool)
+    focus = on
+  action flipFocus
+    focus = not focus
+
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" testId="app" width="100%" height="100%" font-family="Jost" color="ink"
+      background-color="paper"
+      for e in stack(nav) key=e.id
+        if e.name == "shelf"
+          column navigationKey=`${e.id}` navigationBar="none" navigationScroll="books" position="absolute" inset=0 display="flex"
+            flex-direction="column" background-color="paper"
+            Paper()
+            if status.ready and not status.connected
+              scroll id="books" flex=1 min-height=0
+                column padding="32px 24px" gap=16 max-width="34rem" width="100%" margin="0 auto" box-sizing="border-box"
+                  Banner(label="Speed Read")
+                  text "Verbinde dein BookOrbit, dann steht deine Bibliothek hier." text-align="center" color="muted" margin-bottom=16
+                  input value=url input=editUrl placeholder="books.example.org" aria-label="Adresse" inputmode="url" appearance="none"
+                    autocapitalize="none" autocorrect="off" spellcheck=false testId="url" class=LookField
+                  input type="password" value=key input=editKey submit=link placeholder="API-Schlüssel" aria-label="API-Schlüssel" appearance="none"
+                    autocapitalize="none" autocorrect="off" testId="key" class=LookField
+                  text (linkError != "" and not pending(linked) ? linkError : "Den Schlüssel legst du in BookOrbit an: Einstellungen, API-Schlüssel, mit Schreibrecht.")
+                    font-size="0.875rem" color=(linkError != "" and not pending(linked) ? "rust" : "muted") testId="link-note"
+                  column padding-top=12
+                    Seal(label=(pending(linked) ? "Verbindet…" : "Verbinden"), id="link", off=(url.trim() == "" or key.trim() == "" or pending(linked)), press=link)
+            else
+              list id="books" appearance="none" flex=1 min-height=0 refresh=sync refreshing=pending(synced)
+                column id="top" padding="12px 24px 0"
+                  Banner(label="Die Bibliothek")
+                  row align-items="center" gap=12 height=52 margin-top=18 padding="0 16px" border-radius=12 background-color="card" border="1px solid hairline"
+                    image "symbol:search" color="muted" aria-hidden=true
+                    input type="search" value=query input=search placeholder="Titel oder Autor" aria-label="Bücher suchen" testId="search"
+                      appearance="none" flex=1 min-width=0 height="100%" background-color="transparent" border="none"
+                  row gap=8 padding="14px 0 4px" flex-wrap="wrap"
+                    Chip(label="Alle", count=shelf.all, on=(kind == "all"), id="all", press=only("all"))
+                    Chip(label="Angefangen", count=shelf.started, on=(kind == "started"), id="started", press=only("started"))
+                    Chip(label="Offline", count=shelf.saved, on=(kind == "saved"), id="saved", press=only("saved"))
+                if shelf.books.length == 0 and (query != "" or (kind != "all" and shelf.all > 0))
+                  column padding="48px 24px"
+                    text (query != "" ? `Nichts zu „${query.trim()}“` : "Hier ist noch kein Buch.") text-align="center" color="muted" testId="nothing"
+                else if shelf.books.length == 0 and syncError != "" and not pending(synced)
+                  Notice(title="Keine Bücher geladen", message=syncError)
+                  column align-items="center"
+                    button press=sync testId="sync-again" appearance="none" class=LookBare min-height=44 color="rust"
+                      text "Nochmal versuchen"
+                else if shelf.books.length == 0 and shelf.known and not pending(synced)
+                  Notice(title="Keine EPUBs", message="In deiner Bibliothek liegt noch kein EPUB.")
+                else
+                  if shelf.current.length > 0 and kind == "all"
+                    column
+                      text "Weiterlesen" role="heading" aria-level=2 class=LookCaps padding="24px 24px 0"
+                      scroll overflow-x="auto" overflow-y="hidden"
+                        row gap=14 padding="14px 24px 4px" align-items="flex-start"
+                          for b in shelf.current key=b.id
+                            button press=show(b.id) appearance="none" testId=`resume-${b.id}` aria-label=`${b.title}, ${b.author}, ${b.percent} %` width="8.25rem"
+                              flex-shrink=0 text-align="left" display="flex" flex-direction="column" class=LookBare
+                              Cover(path=b.cover, width=132)
+                              text b.title line-clamp=2 font-size="1.0625rem" line-height=1.25 margin-top=10
+                              text `${b.percent} %` font-size="0.875rem" color="muted" font-variant-numeric="tabular-nums"
+                  text (query != "" ? "Treffer" : kind == "started" ? "Angefangen" : kind == "saved" ? "Offline" : "Alle Bücher") role="heading" aria-level=2 class=LookCaps
+                    padding="24px 24px 6px"
+                  for b in shelf.books key=b.id
+                    row align-items="center" width="100%" box-sizing="border-box" padding="0 14px 0 24px"
+                      button press=show(b.id) appearance="none" testId=`book-${b.id}` class=LookBare display="flex" align-items="center" gap=14
+                        flex=1 min-width=0 padding="9px 0" text-align="left"
+                        Cover(path=b.cover, width=44)
+                        column flex=1 min-width=0
+                          text b.title line-clamp=2 font-size="1.0625rem"
+                          text [b.author, place(b)].filter(t => t != "").join(" · ") line-clamp=1 font-size="0.875rem" color="muted" font-variant-numeric="tabular-nums"
+                      Keep(book=b.id, saved=b.saved, loading=(fetching == b.id), waiting=waiting.includes(b.id), part=part(fetched, b.id), keep=keepOffline, stop=stopFetching)
+                  if shelf.books.length < shelf.total
+                    button press=more testId="more" appearance="none" class=LookBare padding="14px 24px" color="rust"
+                      text "Weitere anzeigen"
+                text (fetchError != "" ? fetchError : syncError != "" ? `Offline: ${syncError}` : `${shelf.total} ${shelf.total == 1 ? "EPUB" : "EPUBs"}`) testId="shelf-note"
+                  padding="16px 24px 132px" font-size="0.875rem" color="muted" text-align="center"
+              row position="absolute" left=20 right=20 bottom="calc(var(--exact-safe-area-inset-bottom) + 4px)" height=70 class=LookDock
+                button aria-current="page" press=home appearance="none" class=LookTab color="rust" testId="open-shelf"
+                  image "symbol:book" aria-hidden=true
+                  text "Bibliothek" class=LookTabname
+                column width=84 align-items="center"
+                  for b in shelf.current.slice(0, 1) key=b.id
+                    column margin-top=-38
+                      Go(size=66, icon="symbol:play", label=`${b.title} weiterlesen`, id="resume", off=false, press=read(b.id))
+                button press=openSettings appearance="none" class=LookTab color="ink" testId="open-settings"
+                  image "symbol:adjust" aria-hidden=true
+                  text "Optionen" class=LookTabname
+
+        if e.name == "book"
+          column navigationKey=`${e.id}` navigationBar="none" navigationScroll="detail" -exact-safe-area="top" position="absolute" inset=0
+            background-color="paper" status-bar-style="light-content"
+            for b in opened.filter(x => x.id == e.params.id) key=b.id
+              scroll id="detail" position="absolute" inset=0
+                column position="relative" height=`${round(screen.width * 1.18)}px` max-height="58vh" min-height=280 overflow="hidden" background-color="sand"
+                  if b.art == ""
+                    column position="absolute" inset=0 align-items="center" justify-content="center"
+                      image "symbol:book" font-size="4rem" color="paper" aria-hidden=true
+                  else
+                    image b.art alt="" position="absolute" inset=0 width="100%" height="100%" object-fit="cover" object-position="50% 20%" testId="art"
+                  // Keeps the clock and the buttons readable on any picture.
+                  view position="absolute" top=0 left=0 right=0 height=130 background-image="linear-gradient(to bottom, #00000073, #00000000)" aria-hidden=true
+                  svg viewBox="0 0 390 60" preserveAspectRatio="none" position="absolute" left=0 right=0 bottom=-1 width="100%" height=56 aria-hidden=true
+                    path d="M0 60L0 19L6 19L12 26L18 17L24 19L30 27L36 30L42 28L48 23L54 21L60 27L66 25L72 24L78 23L84 31L90 24L96 24L102 21L108 22L114 24L120 19L126 24L132 24L138 25L144 16L150 15L156 15L162 13L168 17L174 18L180 15L186 19L192 12L198 16L204 16L210 9L216 15L222 7L228 12L234 8L240 11L246 9L252 19L258 19L264 12L270 15L276 20L282 13L288 21L294 21L300 17L306 19L312 26L318 25L324 24L330 29L336 28L342 30L348 25L354 28L360 22L366 25L372 26L378 26L384 30L390 25L390 60z" fill="paper"
+                column position="relative" align-items="center" padding="4px 28px 48px" max-width="36rem" width="100%" margin="0 auto" box-sizing="border-box"
+                  row align-items="center" justify-content="center" gap=10 width="100%"
+                    Laurel(mirror=false)
+                    text b.author font-family="Cinzel" font-weight=600 font-size="0.875rem" color="rust" text-align="center" line-clamp=2 flex-shrink=1 testId="detail-author"
+                    Laurel(mirror=true)
+                  text b.title role="heading" aria-level=1 font-family="Cinzel" font-weight=700 font-size=(b.title.length > 46 ? "1.375rem" : b.title.length > 24 ? "1.625rem" : "2rem")
+                    line-height=1.15 text-align="center" text-wrap="balance" margin-top=10 testId="detail-title"
+                  text (b.finished ? "Gelesen" : b.percent > 0 ? `${b.percent} % gelesen` : "Noch nicht begonnen") color="muted" margin-top=8
+                    font-variant-numeric="tabular-nums" testId="detail-place"
+                  column width="100%" margin-top=28
+                    Seal(label=(b.finished ? "Nochmal lesen" : b.percent > 0 ? "Weiterlesen" : "Beginnen"), id="start", off=false, press=read(b.id))
+                  if b.saved
+                    row align-items="center" gap=8 margin-top=26 min-height=44 color="muted"
+                      image "symbol:checkmark" aria-hidden=true
+                      text "Offline verfügbar" testId="saved"
+                  else if fetching == b.id or waiting.includes(b.id)
+                    button press=stopFetching(b.id) testId="stop-offline" appearance="none" class=LookKeep color="muted"
+                      Ring(part=part(fetched, b.id))
+                      text (fetching == b.id ? `Lädt ${round(100 * part(fetched, b.id))} % - abbrechen` : "Wartet - abbrechen") font-variant-numeric="tabular-nums"
+                  else
+                    button press=keepOffline(b.id) testId="keep-offline" appearance="none" class=LookKeep color="rust"
+                      image "symbol:sf/arrow.down.circle" font-size=22 aria-hidden=true
+                      text "Für offline laden" font-weight=500
+                  if fetchError != ""
+                    text fetchError color="rust" font-size="0.875rem" text-align="center"
+            Paper()
+            column position="absolute" left=20 top="calc(var(--exact-safe-area-inset-top) + 6px)"
+              Square(icon="symbol:back", label="Zurück", id="back", press=back)
+
+        if e.name == "settings"
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationBar="none" navigationScroll="settings-list" position="absolute" inset=0
+            display="flex" flex-direction="column" background-color="paper"
+            Paper()
+            SheetTop(title="Optionen", id="close-settings", press=back)
+            scroll id="settings-list" flex=1 min-height=0
+              column padding="4px 24px 40px" gap=4
+                column gap=10 padding="8px 0 16px"
+                  text "Darstellung"
+                  Segments(label="Darstellung", options=[Choice(id="system", label="Wie iPhone", test="scheme-system"), Choice(id="light", label="Hell", test="scheme-light"), Choice(id="dark", label="Dunkel", test="scheme-dark")],
+                    chosen=scheme, each=((min(544, screen.width) - 56) / 3), still=screen.prefersReducedMotion, pick=paint)
+                row class=LookSetting
+                  column flex=1 min-width=0
+                    text "Sanft anlaufen"
+                    text "Die ersten Wörter kommen langsamer." font-size="0.875rem" color="muted"
+                  input type="checkbox" switch accent-color="seal" checked=ramp change=setRamp aria-label="Sanft anlaufen" testId="ramp"
+                row class=LookSetting
+                  column flex=1 min-width=0
+                    text "Fokusmodus"
+                    text "Nur das Wort. Tippen hält an." font-size="0.875rem" color="muted"
+                  input type="checkbox" switch accent-color="seal" checked=focus change=setFocus aria-label="Fokusmodus" testId="focus-setting"
+                column gap=10 padding="14px 0 18px" border-top="1px solid hairline"
+                  column
+                    text "Bilder und Tabellen"
+                    text "Beim Speed Read anhalten und zeigen oder überspringen." font-size="0.875rem" color="muted"
+                  Segments(label="Bilder und Tabellen", options=[Choice(id="stop", label="Anhalten", test="pictures-stop"), Choice(id="skip", label="Überspringen", test="pictures-skip")],
+                    chosen=pictures, each=((min(544, screen.width) - 56) / 2), still=screen.prefersReducedMotion, pick=setPictures)
+                row class=LookSetting
+                  text "BookOrbit" flex=1
+                  text status.host color="muted" testId="host" line-clamp=1
+                button commandfor="unlink" command="show-modal" testId="unlink-open" appearance="none" class=LookSetting background-color="transparent" border-radius=0 color="rust" text-align="left"
+                  text "Verbindung trennen"
+
+        if e.name == "read"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" -exact-safe-area="bottom" position="absolute" inset=0 background-color="paper"
+            Reader(book=e.params.id, row=first(opened), active=(top(nav).id == e.id), visible=visible, zero=time.epochAtZero, wpm=wpm, ramp=ramp,
+              jump=jump, width=screen.width, still=screen.prefersReducedMotion, speed=speed, focus=focus, pictures=pictures, flipFocus=flipFocus, leave=leave, openContents=openContents, goTo=choose)
+
+        if e.name == "contents"
+          column navigationKey=`${e.id}` navigationPresentation="modal" navigationBar="none" navigationScroll="contents-list" position="absolute" inset=0
+            display="flex" flex-direction="column" background-color="paper"
+            Paper()
+            SheetTop(title="Inhalt", id="close-contents", press=back)
+            Contents(book=e.params.id, choose=choose)
+      dialog id="unlink" role="alertdialog" aria-label="Verbindung trennen?"
+        text "Geladene Bücher und noch nicht gesendete Lesezeit werden vom iPhone gelöscht."
+        button press=unlink destructive=true commandfor="unlink" command="close" testId="unlink-confirm"
+          text "Trennen"
+        button commandfor="unlink" command="close"
+          text "Abbrechen"
+
+style LookField
+  height=52
+  padding="0 16px"
+  border-radius=12
+  border="1px solid hairline"
+  background-color="card"
+  color="ink"
+  width="100%"
+  box-sizing="border-box"
+
+style LookCaps
+  font-family="Cinzel"
+  font-weight=600
+  font-size="1.125rem"
+  color="ink"
+
+style LookBare
+  background-color="transparent"
+  border="none"
+  border-radius=0
+  color="ink"
+  padding=0
+
+style LookDock
+  display="flex"
+  align-items="center"
+  justify-content="space-between"
+  padding="0 10px"
+  box-sizing="border-box"
+  border-radius=22
+  border="1px solid hairline"
+  background-color="card"
+  box-shadow="0 8px 24px #3c230f24"
+
+style LookTab
+  background-color="transparent"
+  border="none"
+  border-radius=0
+  padding=0
+  display="flex"
+  flex-direction="column"
+  align-items="center"
+  justify-content="center"
+  gap=3
+  flex=1
+  height=58
+  font-size="min(-exact-body, 22px)"
+
+style LookTabname
+  font-family="Cinzel"
+  font-weight=600
+  font-size="min(-exact-caption2, 14px)"
+
+style LookKeep
+  display="flex"
+  align-items="center"
+  justify-content="center"
+  gap=10
+  margin-top=14
+  min-height=48
+  padding="0 22px"
+  border="1px solid hairline"
+  border-radius=24
+  background-color="card"
+
+style LookSetting
+  display="flex"
+  align-items="center"
+  gap=12
+  min-height=56
+  padding="8px 0"
+  width="100%"
+  border-top="1px solid hairline"
+
+fn part(f: option<Fetched>, id: string): number = match f { case some(r) => (r.book == id ? r.done / max(1, r.total) : 0), case none => 0 }
+
+// How much of a book is here, as a ring around a square that stops it.
+component Ring
+  props
+    part: number
+  view
+    svg width=22 height=22 viewBox="0 0 22 22" aria-hidden=true flex-shrink=0
+      circle cx=11 cy=11 r=9.5 fill="none" stroke="hairline" stroke-width=2
+      circle cx=11 cy=11 r=9.5 fill="none" stroke="rust" stroke-width=2 stroke-linecap="round" stroke-dasharray=`${59.7 * part} 60` transform="rotate(-90 11 11)"
+      rect x=8 y=8 width=6 height=6 rx=1 fill="rust"
+
+// Keeps a book on the phone, says how far that is, or that it is here.
+component Keep
+  props
+    book: string
+    saved: bool
+    loading: bool
+    waiting: bool
+    part: number
+    keep: action
+    stop: action
+  view
+    if saved
+      column class=LookKept color="muted" testId=`kept-${book}`
+        image "symbol:select-fill" font-size=20 aria-hidden=true
+        // exact-accept lower-text-px-width
+        text "Offline" class=LookKeptName
+    else if loading or waiting
+      // exact-accept lower-text-px-width
+      button press=stop(book) appearance="none" class=LookKept aria-label="Laden abbrechen" testId=`stop-${book}` color="muted"
+        Ring(part=part)
+        // exact-accept lower-text-px-width
+        text (loading ? `${round(100 * part)} %` : "Wartet") class=LookKeptName
+    else
+      // exact-accept lower-text-px-width
+      button press=keep(book) appearance="none" class=LookKept aria-label="Für offline laden" testId=`keep-${book}` color="rust"
+        image "symbol:sf/arrow.down.circle" font-size=22 aria-hidden=true
+        // exact-accept lower-text-px-width
+        text "Laden" class=LookKeptName
+
+style LookKept
+  width=64
+  height=56
+  flex-shrink=0
+  padding=0
+  border="none"
+  border-radius=0
+  background-color="transparent"
+  display="flex"
+  flex-direction="column"
+  align-items="center"
+  justify-content="center"
+  gap=3
+
+style LookKeptName
+  font-size="min(-exact-caption1, 14px)"
+  font-variant-numeric="tabular-nums"
+  white-space="nowrap"
+
+// A picture on its mount, or a table, with its caption.
+component Plate
+  props
+    shown: Figure
+    width: number
+  view
+    column align-items="center" gap=14 width="100%" testId=`figure-${shown.id}`
+      if shown.lines.length > 0
+        scroll overflow-x="auto" overflow-y="hidden" width="100%"
+          column width=max(width, shown.columns * 104) border-top="1px solid gilt"
+            for l in shown.lines key=l.id
+              row border-bottom="1px solid hairline" padding="8px 0" gap=12
+                for c, i in l.cells key=`${i}`
+                  text c flex=1 min-width=0 text-align="left" font-family="EB Garamond" font-size="1.125rem" line-height=1.3 font-weight=(l.head ? 700 : 400) color="ink"
+      else if shown.path == ""
+        column align-items="center" gap=10 padding="36px 24px" width="100%" box-sizing="border-box" border="1px solid hairline" border-radius=8 background-color="card" color="muted"
+          image "symbol:photo" font-size=30 aria-hidden=true
+          text "Dieses Bild ist nicht geladen." text-align="center"
+          if shown.alt != ""
+            text shown.alt font-size="0.9375rem" text-align="center"
+      else
+        // Ink drawings with a clear ground stay readable on dark paper.
+        view background-color="mount" border-radius=6 padding=8 box-shadow="0 10px 24px #3c230f38"
+          image shown.path alt=(shown.alt != "" ? shown.alt : "Bild") width=pictureWidth(shown, width - 16) height=(pictureWidth(shown, width - 16) * shown.height / max(1, shown.width)) object-fit="contain" border-radius=2
+      if shown.caption != ""
+        text shown.caption font-family="EB Garamond" font-size="1.125rem" line-height=1.4 color="muted" text-align="center" text-wrap="balance" testId="caption"
+
+component Paper
+  view
+    image "assets/paper.png" alt="" aria-hidden=true position="absolute" left=0 top="calc(-1 * var(--exact-safe-area-inset-top))" width="100%"
+      height="calc(100% + var(--exact-safe-area-inset-top) + var(--exact-safe-area-inset-bottom))" object-fit="cover" opacity=0.16 pointer-events="none"
+
+component Laurel
+  props
+    mirror: bool
+  view
+    svg width=34 height=10 viewBox="0 0 34 10" flex-shrink=0 aria-hidden=true
+      path d=(mirror ? "M33 5H1M26 5L30 1.5M26 5L30 8.5M19 5l4-3.5M19 5l4 3.5M12 5l4-3.5M12 5l4 3.5" : "M1 5h32M8 5L4 1.5M8 5L4 8.5M15 5l-4-3.5M15 5l-4 3.5M22 5l-4-3.5M22 5l-4 3.5")
+        fill="none" stroke="gilt" stroke-width=1.2 stroke-linecap="round"
+
+component Banner
+  props
+    label: string
+  view
+    row align-items="center" justify-content="center" gap=12
+      Laurel(mirror=false)
+      text label role="heading" aria-level=1 font-family="Cinzel" font-size="min(-exact-title1, 40px)" text-align="center" flex-shrink=1
+      Laurel(mirror=true)
+
+component Notice
+  props
+    title: string
+    message: string
+  view
+    column align-items="center" gap=6 padding="48px 32px 12px"
+      text title font-size="1.125rem" font-weight=500 text-align="center"
+      text message color="muted" text-align="center"
+
+component Chip
+  props
+    label: string
+    count: number
+    on: bool
+    id: string
+    press: action
+  view
+    button press=press aria-pressed=on testId=`only-${id}` appearance="none" display="flex" align-items="center" gap=6 height=44 padding="0 14px" border-radius=11
+      border="1px solid hairline" background-color=(on ? "night" : "card") color=(on ? "ink.on-night" : "ink")
+      text label font-size="min(-exact-subheadline, 24px)"
+      text `${count}` font-size="min(-exact-subheadline, 24px)" opacity=0.7 font-variant-numeric="tabular-nums"
+
+component Square
+  props
+    icon: string
+    label: string
+    id: string
+    press: action
+  view
+    button press=press aria-label=label testId=id appearance="none" width=44 height=44 padding=0 border="none" border-radius=12 background-color="card" color="ink"
+      display="flex" align-items="center" justify-content="center" flex-shrink=0 box-shadow="0 2px 7px #3c230f24"
+      image icon font-size=18
+
+component SheetTop
+  props
+    title: string
+    id: string
+    press: action
+  view
+    row align-items="center" padding="20px 24px 12px" gap=12
+      text title role="heading" aria-level=1 class=LookCaps flex=1
+      Square(icon="symbol:close", label="Schließen", id=id, press=press)
+
+// The round seal with its dotted gold ring.
+component Go
+  props
+    size: number
+    icon: string
+    label: string
+    id: string
+    off: bool
+    press: action
+  view
+    button press=press aria-label=label disabled=off testId=id appearance="none" width=(size + 16) height=(size + 16) padding=0 border="none" background-color="transparent"
+      position="relative" display="flex" align-items="center" justify-content="center" flex-shrink=0 opacity=(off ? 0.5 : 1)
+      svg position="absolute" inset=0 width=(size + 16) height=(size + 16) viewBox=`0 0 ${size + 16} ${size + 16}` aria-hidden=true
+        circle cx=(size / 2 + 8) cy=(size / 2 + 8) r=(size / 2 + 6.5) fill="card" stroke="gilt" stroke-width=2 stroke-dasharray="0.1 5" stroke-linecap="round"
+        circle cx=(size / 2 + 8) cy=(size / 2 + 8) r=(size / 2) fill="seal"
+      image icon color="ink.on-seal" font-size=(size * 0.34) position="relative"
+
+component Seal
+  props
+    label: string
+    id: string
+    off: bool
+    press: action
+  view
+    column padding=3 border="2px dotted gilt" border-radius=26 width="100%" box-sizing="border-box" opacity=(off ? 0.5 : 1)
+      button press=press disabled=off testId=id appearance="none" width="100%" min-height=60 border="none" border-radius=20 background-color="seal" color="ink.on-seal"
+        display="flex" align-items="center" justify-content="center"
+        text label font-size="1.125rem" font-weight=500 color="ink.on-seal"
+
+// A cover in a book's own shape.
+component Cover
+  props
+    path: string
+    width: number
+  view
+    column width=width height=(width * 1.5) overflow="hidden" flex-shrink=0 border="1px solid hairline" background-color="card" box-sizing="border-box"
+      border-radius=(width > 100 ? 8 : 4) align-items="center" justify-content="center"
+      if path == ""
+        image "symbol:book" color="muted" aria-hidden=true
+      else
+        image path alt="" width="100%" height="100%" object-fit="cover"
+
+// A choice of a few whose mark glides to the chosen one.
+component Segments
+  props
+    label: string
+    options: Choice[]
+    chosen: string
+    each: number
+    still: bool
+    pick: action
+  view
+    row role="radiogroup" aria-label=label appearance="none" position="relative" padding="2px 4px" border-radius=12 background-color="hairline"
+      view position="absolute" left=4 top=4 width=each height=40 border-radius=9 background-color="thumb" box-shadow="0 1px 4px #3c230f33" aria-hidden=true
+        translate=`${each * max(0, options.map(o => o.id).indexOf(chosen))}px 0px` transition=(still ? "none" : "translate -exact-spring(380,30,1)")
+      for o in options key=o.id
+        // The label shrinks to its segment.
+        // exact-accept lower-text-px-width
+        button role="radio" aria-checked=(chosen == o.id) press=pick(o.id) testId=o.test appearance="none" width=each height=44 padding=0 border="none" border-radius=9
+          background-color="transparent" position="relative" display="flex" align-items="center" justify-content="center"
+          text o.label font-size="0.9375rem" color=(chosen == o.id ? "ink" : "muted") transition=(still ? "none" : "color 200ms ease") -exact-fit="shrink" white-space="nowrap"
+
+// A number of three digits whose digits roll to their place.
+component Roll
+  props
+    value: number
+    lively: bool
+    color: string
+  view
+    row aria-label=`${value}` role="img" height=26 font-size=21 font-weight=500 font-variant-numeric="tabular-nums" color=color testId="wpm"
+      for place in [100, 10, 1] key=`${place}`
+        column height=26 overflow="hidden" aria-hidden=true
+          column translate=`0px ${-26 * digit(value, place)}px` transition=(lively ? "translate -exact-spring(320,28,1)" : "none")
+            for d in range(10) key=`${d}`
+              text `${d}` line-height="26px" height=26
+
+// One word between two marks, its focal letter always in the same place.
+component Word
+  props
+    shown: option<Flash>
+    width: number
+    most: number
+  view
+    column width=width height=116
+      view height=18 width=2 margin-left="calc(40% - 1px)" background-color="gilt" aria-hidden=true
+      match shown
+        case some(w)
+          row width="100%" height=80 align-items="center" white-space="pre" font-weight=500 font-size=wordSize(w, width, most) color="ink" testId="flash"
+            // What the focal letter leaves is shared 4 to 6, so its middle stays at 40 % whatever its width.
+            row flex=4 min-width=0 justify-content="flex-end"
+              text w.lead white-space="pre" flex-shrink=0 color="muted" font-weight=400 testId="lead"
+              text w.before white-space="pre" flex-shrink=0 testId="before"
+            text w.focal white-space="pre" flex-shrink=0 color="rust" testId="focal"
+            row flex=6 min-width=0
+              text w.after white-space="pre" flex-shrink=0 testId="after"
+              text w.trail white-space="pre" flex-shrink=0 color="muted" font-weight=400 testId="trail"
+        case none
+          view height=80
+      view height=18 width=2 margin-left="calc(40% - 1px)" background-color="gilt" aria-hidden=true
+
+component Reader
+  props
+    book: string
+    row: option<Row>
+    active: bool
+    visible: bool
+    zero: number
+    wpm: number
+    ramp: bool
+    jump: string
+    width: number
+    still: bool
+    focus: bool
+    pictures: string
+    speed: action
+    flipFocus: action
+    leave: action
+    openContents: action
+    goTo: action
+  // `speed`: one word at a time; `text`: the page.
+  state mode = "speed"
+  // The speed ruler is open, and words flash at the speed it shows without moving the place.
+  state tuning = false
+  state sample = 0
+  state sampleDue = 0
+  // Where the ruler stands, in steps of 25 words a minute.
+  state notch = 6
+  // Where a finger holds the wave, and the word it has pulled under the needle; -1 when none does.
+  state grab = 0
+  state pulled = -1
+  state at = 0
+  state playing = false
+  // Which figure of the word, or of the end of the book, is shown; -1 while none is.
+  state plate = -1
+  state tailing = false
+  // The word whose figures were shown last, so that going on does not show them again.
+  state seen = ""
+  // Start flashing as soon as the page asked for is here.
+  state starting = false
+  state due = 0
+  state since = 0
+  state error = ""
+  state startedAt = 0
+  state activeMs = 0
+  state from = 0
+  mutation page as shape Page then placed
+  mutation saved as shape Reply queue
+  derive words = match page { case some(p) => p.words, case none => [] }
+  derive word = words.at(at)
+  derive section = match word { case some(w) => w.section, case none => 0 }
+  derive index = match word { case some(w) => w.index, case none => 0 }
+  derive percent = match word { case some(w) => w.percent, case none => 0 }
+  derive ended = match page { case some(p) => p.last and at + 1 >= p.words.length, case none => false }
+  resource wave = wave(book, section, floor(index / 100)) when words.length > 0 as shape Wave else empty()
+  resource contents = contents(book) as shape Heading[] else empty()
+  derive tail = match page { case some(p) => p.tail, case none => [] }
+  derive figures = tailing ? tail : match word { case some(w) => w.figures, case none => [] }
+  derive spot = pulled >= 0 ? pulled : index
+  derive shown = pulled >= 0 or tuning ? wave.words.at(round(tuning ? sample : pulled) - wave.from) : word
+  derive stage = stageWidth(width)
+  derive chapter = max(0, wave.before + wave.starts.filter(n => n <= spot).length - 1)
+  derive lit = playing or tuning or pulled >= 0
+  resource passage = passage(book, section, index) when words.length > 0 and not playing and mode == "text" as shape Paragraph[] else empty()
+
+  task begin mount
+    after(1, open)
+  task try when tuning
+    every(frame, flashSample)
+  task seat when tuning
+    after(1, seatRuler)
+  task follow when jump != "" key=jump
+    after(1, land)
+  task tick when playing
+    every(frame, step)
+  task find when mode == "text" and passage.length > 0 and not playing key=`${section}-${index}`
+    after(1, reveal)
+  task keep when playing
+    every(10000, save)
+  task rest when plate == 0
+    after(1, save)
+  task hide when playing and not visible
+    after(1, pause)
+
+  action open
+    send page = seek(book, 0, 0, "open", "")
+  action land
+    playing = false
+    send page = seek(book, 0, 0, "link", jump)
+  action reveal
+    scrollIntoView("here", block="center")
+  action retry
+    error = ""
+    send page = seek(book, section, index, (words.length == 0 ? "open" : "at"), "")
+
+  action flashSample
+    let now = performanceNow()
+    if now >= sampleDue
+      let to = sample + 1 < wave.from + wave.words.length ? sample + 1 : index
+      sample = to
+      sampleDue = now + beat(wave.words.at(to - wave.from)) * 60000 / wpm
+  action tune
+    if tuning
+      tuning = false
+    else
+      sample = index
+      sampleDue = 0
+      notch = (wpm - 150) / 25
+      tuning = true
+  action seatRuler
+    scrollIntoView(`notch-${notch}`, block="nearest", inline="center")
+  action slide(x: number, y: number)
+    let to = min(30, max(0, x / 15))
+    if round(to) != round(notch)
+      haptic("selection")
+      speed(150 + 25 * round(to))
+    notch = to
+  action nudge(by: number)
+    let to = min(30, max(0, round(notch) + by))
+    scrollIntoView(`notch-${to}`, block="nearest", inline="center", behavior="smooth")
+  action hold(e: PointerEvent)
+    if words.length > 0
+      tuning = false
+      grab = e.clientX
+      pulled = index
+  action pull(e: PointerEvent)
+    if pulled >= 0
+      pulled = min(wave.from + wave.words.length - 1, max(wave.from, index - (e.clientX - grab) / 6))
+  action drop
+    if pulled >= 0
+      if round(pulled) == index
+        pulled = -1
+      else
+        send page = seek(book, section, round(pulled), "at", "")
+  action dropped
+    pulled = -1
+  action look(to: string)
+    tuning = false
+    mode = to
+  action placed
+    pulled = -1
+    plate = -1
+    tailing = false
+    match page
+      case some(p)
+        error = p.error
+        if p.ok and p.words.length > 0
+          let begins = starting
+          at = 0
+          if startedAt == 0
+            from = match first(p.words) { case some(w) => w.percent, case none => 0 }
+          let stop = match first(p.words) { case some(w) => pictures == "stop" and w.figures.length > 0 and seen != `${w.section}-${w.index}`, case none => false }
+          if (begins or playing) and stop
+            playing = false
+            starting = false
+            seen = match first(p.words) { case some(w) => `${w.section}-${w.index}`, case none => "" }
+            plate = 0
+          else if begins or playing
+            playing = true
+            starting = false
+            // A moment for the eye to find the focal letter.
+            due = performanceNow() + (begins ? 600 : 0) + beat(first(p.words)) * 60000 / wpm
+        else
+          playing = false
+          starting = false
+      case none
+        error = ""
+
+  action step
+    let now = performanceNow()
+    // The phone slept or the app was away: do not race through what was missed.
+    if now - due > 1500
+      playing = false
+    else if now >= due and not pending(page)
+      if at + 1 < words.length
+        let eased = ramp ? min(1, 0.6 + 0.4 * since / 80) : 1
+        let time = beat(words.at(at + 1)) * 60000 / (wpm * eased)
+        let next = at + 1
+        at = next
+        since = since + 1
+        due = max(due, now - 50) + time
+        activeMs = activeMs + time
+        seen = ""
+        match words.at(next)
+          case some(w)
+            if pictures == "stop" and w.figures.length > 0
+              playing = false
+              seen = `${w.section}-${w.index}`
+              plate = 0
+          case none
+            playing = false
+      else if ended
+        playing = false
+        if pictures == "stop" and tail.length > 0
+          tailing = true
+          plate = 0
+        // exact-accept type-performance-now-persisted
+        send saved = savePosition(book, section, index, zero + now, startedAt, activeMs, from)
+      else
+        send page = seek(book, section, index, "next", "")
+
+  // From one figure to the next, then on with the words.
+  action onward
+    if plate + 1 < figures.length
+      plate = plate + 1
+    else
+      plate = -1
+      if tailing
+        tailing = false
+      else
+        since = 0
+        due = performanceNow() + 600 + beat(word) * 60000 / wpm
+        playing = true
+  action putAway
+    plate = -1
+    tailing = false
+
+  action toggle
+    if playing
+      pause()
+    else
+      play()
+  action play
+    tuning = false
+    mode = "speed"
+    if startedAt == 0
+      startedAt = zero + performanceNow()
+    since = 0
+    starting = true
+    send page = seek(book, section, index, "sentence", "")
+  action save
+    if activeMs > 0
+      // exact-accept type-performance-now-persisted
+      send saved = savePosition(book, section, index, zero + performanceNow(), startedAt, activeMs, from)
+  action pause
+    playing = false
+    starting = false
+    if activeMs > 0
+      // exact-accept type-performance-now-persisted
+      send saved = savePosition(book, section, index, zero + performanceNow(), startedAt, activeMs, from)
+  action move(how: string)
+    send page = seek(book, section, index, how, "")
+  action pick(to: number)
+    send page = seek(book, section, to, "at", "")
+
+  view
+    column position="absolute" inset=0 display="flex" flex-direction="column" wakelock=(playing ? "screen" : "none")
+      Paper()
+      row padding="8px 24px 0" align-items="center" justify-content="space-between" class=LookFade opacity=(playing ? 0.2 : 1)
+        Square(icon="symbol:back", label="Schließen", id="close", press=leave)
+        Segments(label="Ansicht", options=[Choice(id="text", label="Lesen", test="mode-text"), Choice(id="speed", label="Speed", test="mode-speed")], chosen=mode, each=92, still=still, pick=look)
+        Square(icon="symbol:list", label="Inhalt", id="open-contents", press=openContents)
+      if error != ""
+        EmptyState(symbol="symbol:alert", title="Das geht gerade nicht", message=error)
+          button press=retry testId="retry"
+            text "Nochmal versuchen"
+      else if words.length == 0
+        column flex=1 align-items="center" justify-content="center"
+          progress aria-label="Lädt"
+      else if mode == "text"
+        scroll flex=1 min-height=0 testId="passage" margin-top=8 mask-image="linear-gradient(to bottom, #00000000 0%, #000000 5%, #000000 94%, #00000000 100%)"
+          column gap=4 padding="24px 28px 32px" max-width="40rem" margin="0 auto"
+            for p in passage key=p.id
+              column width="100%"
+                for f in p.figures key=f.id
+                  column padding="18px 0" width="100%"
+                    Plate(shown=f, width=(min(640, width) - 56))
+                if p.before != "" or p.here
+                  button press=pick(p.index) id=(p.here ? "here" : p.id) testId=`paragraph-${p.index}` appearance="none" class=LookBare text-align="left" padding="6px 0" min-height=44
+                    width="100%" display="block"
+                    text font-family="EB Garamond" font-size="1.3125rem" line-height=1.5 color=(p.here ? "ink" : "muted")
+                      text p.before
+                      text p.word color="rust" text-decoration="underline"
+                      text p.after
+        column padding="0 24px calc(12px + var(--exact-safe-area-inset-bottom))" max-width="40rem" width="100%" margin="0 auto" box-sizing="border-box"
+          Controls(wave=wave, spot=spot, wpm=wpm, percent=percent, playing=playing, ended=ended, tuning=tuning, notch=notch, still=still, hold=hold, pull=pull, drop=drop, dropped=dropped,
+            tune=tune, slide=slide, nudge=nudge, move=move, toggle=toggle, focus=focus, flipFocus=flipFocus)
+      else
+        scroll flex=1 min-height=0
+          column align-items="center" padding="20px 24px calc(24px + var(--exact-safe-area-inset-bottom))" max-width="40rem" width="100%" margin="0 auto" box-sizing="border-box"
+            column position="relative" width=stage height=300
+              // The cover rests here until the words come.
+              column position="absolute" inset=0 align-items="center" justify-content="center" opacity=(lit ? 0 : 1) scale=(lit ? 0.96 : 1)
+                transition=(still ? "none" : "opacity 260ms ease, scale 320ms cubic-bezier(0.2, 0.8, 0.2, 1)")
+                column border-radius=8 box-shadow="0 12px 26px #3c230f40"
+                  Cover(path=(match row { case some(b) => b.art, case none => "" }), width=200)
+              if lit and not (playing and focus)
+                column position="absolute" left=0 right=0 top=92
+                  Word(shown=shown, width=stage, most=44)
+            column align-items="center" width="100%" class=LookFade opacity=(playing ? 0.2 : 1)
+              row align-items="center" justify-content="center" gap=10 margin-top=16 width="100%" min-height=20
+                Laurel(mirror=false)
+                text (match contents.at(chapter) { case some(h) => h.label, case none => "Speed Read" }) font-family="Cinzel" font-weight=600 font-size="0.8125rem" color="rust"
+                  text-align="center" line-clamp=1 flex-shrink=1 testId="chapter"
+                Laurel(mirror=true)
+              text (match page { case some(p) => p.title, case none => "" }) font-size="1.625rem" font-weight=500 line-height=1.25 line-clamp=2 text-align="center" text-wrap="balance"
+                margin-top=2 testId="title"
+            Controls(wave=wave, spot=spot, wpm=wpm, percent=percent, playing=playing, ended=ended, tuning=tuning, notch=notch, still=still, hold=hold, pull=pull, drop=drop, dropped=dropped,
+              tune=tune, slide=slide, nudge=nudge, move=move, toggle=toggle, focus=focus, flipFocus=flipFocus)
+            if ended and not playing
+              text "Zu Ende gelesen" color="muted" testId="ended"
+            if contents.length > 0
+              column width="100%" class=LookFade opacity=(playing ? 0.2 : 1) margin-top=18
+                text `Kapitel · ${contents.length}` role="heading" aria-level=2 class=LookCaps
+                for h, i in contents.slice(max(0, chapter - 1), max(0, chapter - 1) + 4) key=h.id
+                  button press=goTo(h.href) testId=`near-${h.id}` appearance="none" class=LookBare display="flex" align-items="center" gap=12 width="100%" min-height=46 text-align="left"
+                    column width=20 align-items="center" aria-hidden=true
+                      if max(0, chapter - 1) + i < chapter
+                        image "symbol:checkmark" font-size=14 color="muted"
+                      else
+                        view width=(max(0, chapter - 1) + i == chapter ? 8 : 4) height=(max(0, chapter - 1) + i == chapter ? 8 : 4) border-radius=4
+                          background-color=(max(0, chapter - 1) + i == chapter ? "rust" : "muted")
+                    text h.label flex=1 min-width=0 line-clamp=1 color=(max(0, chapter - 1) + i > chapter ? "muted" : "ink")
+                    if max(0, chapter - 1) + i == chapter
+                      text "Hier" color="rust" font-size="0.9375rem"
+      if playing
+        // Anywhere on the screen stops the words.
+        button press=pause aria-label="Pause" testId="stage" appearance="none" position="absolute" left=0 right=0 bottom=0 top="calc(-1 * var(--exact-safe-area-inset-top))"
+          padding=0 border="none" background-color=(focus ? "paper" : "transparent") border-radius=0 display="flex" flex-direction="column" align-items="center" justify-content="center"
+          system-bars-hidden=focus animation=(focus and not still ? "appear 260ms ease both" : "none")
+          if focus
+            Paper()
+            Word(shown=word, width=stage, most=54)
+      match (plate >= 0 ? figures.at(plate) : none)
+        case some(f)
+          column position="absolute" left=0 right=0 bottom=0 top="calc(-1 * var(--exact-safe-area-inset-top))" background-color="paper" testId="plate"
+            animation=(still ? "none" : "appear 260ms ease both")
+            Paper()
+            scroll flex=1 min-height=0
+              // Anywhere on the page goes on.
+              button press=onward aria-label="Weiterlesen" testId="onward" appearance="none" class=LookBare width="100%" min-height="100%" box-sizing="border-box" display="flex" flex-direction="column"
+                align-items="center" justify-content="center" padding="calc(76px + var(--exact-safe-area-inset-top)) 24px 32px"
+                Plate(shown=f, width=stage)
+            text (figures.length > 1 ? `${plate + 1} von ${figures.length} - Tippen liest weiter` : tailing ? "Tippen schließt das Buch ab" : "Tippen liest weiter") color="muted" font-size="0.9375rem"
+              text-align="center" padding="8px 24px calc(20px + var(--exact-safe-area-inset-bottom))"
+            column position="absolute" left=24 top="calc(var(--exact-safe-area-inset-top) + 8px)"
+              Square(icon="symbol:sf/pause", label="Anhalten", id="put-away", press=putAway)
+        case none
+          view display="none"
+
+style LookFade
+  transition="opacity 280ms ease"
+
+component Controls
+  props
+    wave: Wave
+    spot: number
+    wpm: number
+    percent: number
+    playing: bool
+    ended: bool
+    tuning: bool
+    notch: number
+    still: bool
+    hold: action
+    pull: action
+    drop: action
+    dropped: action
+    tune: action
+    slide: action
+    nudge: action
+    move: action
+    toggle: action
+    focus: bool
+    flipFocus: action
+  view
+    column position="relative" width="100%"
+      // Two halves of the same drawing, dark before the needle and pale after it.
+      row position="relative" width="100%" height=58 margin-top=12 touch-action="pan-y" pointerdown=hold pointermove=pull pointerup=drop pointercancel=dropped testId="wave"
+        aria-hidden=true mask-image="linear-gradient(to right, #00000000 0%, #000000 14%, #000000 86%, #00000000 100%)"
+        view position="absolute" left=0 top=0 width="50%" height=58 overflow="hidden"
+          svg position="absolute" left="100%" top=0 width=(wave.words.length * 6) height=58 viewBox=`0 0 ${max(1, wave.words.length * 6)} 58` translate=`${(wave.from - spot) * 6 - 3}px 0px`
+            path d=wave.path fill="none" stroke="ink" stroke-width=2.5 stroke-linecap="round"
+        view position="absolute" left="50%" top=0 width="50%" height=58 overflow="hidden"
+          svg position="absolute" left=0 top=0 width=(wave.words.length * 6) height=58 viewBox=`0 0 ${max(1, wave.words.length * 6)} 58` translate=`${(wave.from - spot) * 6 - 3}px 0px`
+            path d=wave.path fill="none" stroke="sand" stroke-width=2.5 stroke-linecap="round"
+        view position="absolute" left="calc(50% - 1px)" top=2 width=2 height=54 background-color="rust"
+      row justify-content="space-between" font-size="0.875rem" color="muted" font-variant-numeric="tabular-nums" class=LookFade opacity=(playing ? 0.2 : 1)
+        text `${floor(percent)} %` testId="percent"
+        text left(wave.total * (100 - percent) / 100, wpm) testId="left"
+      row align-items="center" justify-content="space-between" margin-top=10
+        // exact-accept lower-text-px-width
+        button press=tune aria-expanded=tuning aria-label=`Tempo, ${wpm} Wörter pro Minute` testId="tune" appearance="none" class=LookBare transition="opacity 280ms ease" opacity=(playing ? 0.2 : 1) width=70 min-height=52
+          display="flex" flex-direction="column" align-items="center" justify-content="center"
+          Roll(value=wpm, lively=(tuning and not still), color=(tuning ? "rust" : "ink"))
+          // exact-accept lower-text-px-width
+          text "Wörter/min" font-size="min(-exact-caption1, 13px)" color="muted" width=70 text-align="center" white-space="nowrap" -exact-fit="shrink"
+        button press=move("back") aria-label="Satz zurück" testId="back-sentence" appearance="none" class=LookBare transition="opacity 280ms ease" opacity=(playing ? 0.2 : 1) width=48 height=52
+          display="flex" align-items="center" justify-content="center"
+          image "symbol:back" font-size=20
+        Go(size=76, icon=(playing ? "symbol:pause" : "symbol:play"), label=(playing ? "Pause" : "Speed Read starten"), id="play", off=ended, press=toggle)
+        button press=move("forward") aria-label="Satz vor" disabled=ended testId="next-sentence" appearance="none" class=LookBare transition="opacity 280ms ease" opacity=(playing or ended ? 0.2 : 1) width=48 height=52
+          display="flex" align-items="center" justify-content="center"
+          image "symbol:forward-chevron" font-size=20 color="ink"
+        // exact-accept lower-text-px-width
+        button press=flipFocus aria-label="Fokusmodus" aria-pressed=focus testId="focus" appearance="none" class=LookBare transition="opacity 280ms ease" opacity=(playing ? 0.2 : 1) width=70 min-height=52
+          display="flex" flex-direction="column" align-items="center" justify-content="center"
+          column height=26 justify-content="center"
+            image "symbol:sf/viewfinder" font-size=20 color=(focus ? "rust" : "ink") aria-hidden=true
+          // exact-accept lower-text-px-width
+          text (focus ? "Fokus an" : "Fokus") font-size="min(-exact-caption1, 13px)" color=(focus ? "rust" : "muted") width=70 text-align="center" white-space="nowrap" -exact-fit="shrink"
+      if tuning
+        column position="absolute" left=-4 right=-4 bottom=98 height=150 border-radius=22 background-color="night" color="ink.on-night" transform-origin="38px 100%"
+          animation=(still ? "none" : "rise 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both") box-shadow="0 14px 30px #00000059" testId="tuner"
+          row align-items="center" justify-content="space-between" padding="8px 8px 0 20px"
+            text "Lesetempo" font-size="1rem" color="ink.on-night"
+            button press=tune testId="tuned" appearance="none" class=LookBare min-height=44 padding="0 12px" color="ink.on-night"
+              text "Fertig" font-weight=500 color="ink.on-night"
+          row align-items="center" flex=1 min-height=0 padding="0 4px"
+            button press=nudge(-1) aria-label="Langsamer" testId="slower" appearance="none" class=LookBare width=44 height=64 display="flex" align-items="center" justify-content="center" color="ink.on-night"
+              image "symbol:minus" font-size=16
+            view flex=1 min-width=0 height=84 position="relative"
+              scroll position="absolute" inset=0 overflow-x="auto" overflow-y="hidden" scroll-snap-type="x mandatory" scroll=slide testId="ruler" scrollbar-width="none"
+                mask-image="linear-gradient(to right, #00000000 0%, #000000 22%, #000000 78%, #00000000 100%)"
+                // 31 notches of 15, and half a window before the first and after the last.
+                row height=84 width="calc(100% + 450px)"
+                  view flex=1 min-width=0
+                  for n in range(31) key=`${n}`
+                    column id=`notch-${n}` width=15 height=84 flex-shrink=0 align-items="center" padding-top=12 scroll-snap-align="none center"
+                      view width=2 border-radius=1 height=((n % 6 == 0 ? 20 : 12) + 16 * near(n - notch)) background-color="ink.on-night" opacity=(0.4 + 0.6 * near(n - notch))
+                      if n % 6 == 0
+                        text `${150 + 25 * n}` position="absolute" bottom=2 font-size=12 white-space="nowrap" color="ink.on-night" opacity=(0.75 * (1 - near((n - notch) / 1.5)))
+                  view flex=1 min-width=0
+              view position="absolute" left="calc(50% - 1.5px)" top=6 width=3 height=48 border-radius=2 background-color="needle" pointer-events="none"
+            button press=nudge(1) aria-label="Schneller" testId="faster" appearance="none" class=LookBare width=44 height=64 display="flex" align-items="center" justify-content="center" color="ink.on-night"
+              image "symbol:add" font-size=16
+
+component Contents
+  props
+    book: string
+    choose: action
+  resource contents = contents(book) as shape Heading[] else empty()
+  view
+    if failed(contents) or (contents.length == 0 and not pending(contents))
+      EmptyState(symbol="symbol:list", title="Kein Inhaltsverzeichnis", message="Dieses Buch bringt keins mit.")
+    else
+      scroll id="contents-list" flex=1 min-height=0
+        column padding="0 24px 40px"
+          for h in contents key=h.id
+            button press=choose(h.href) testId=`heading-${h.id}` appearance="none" class=LookSetting background-color="transparent" border-radius=0 text-align="left" padding-left=(h.depth * 16)
+              text h.label flex=1 min-width=0

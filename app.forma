@@ -1,0 +1,19 @@
+forma folio
+
+theme
+  AccentColor = light-dark(#a8401d, #d8623a)
+  paper = light-dark(#efe7da, #1b1310)
+  card = light-dark(#f9f4ea, #291e19)
+  thumb = light-dark(#f9f4ea, #7a5f4c)
+  mount = #f9f4ea  scheme=fixed
+  ink = light-dark(#2a1712, #efe3d0)  pair=paper
+  muted = light-dark(#5f4f43, #b09d88)  pair=paper
+  hairline = light-dark(#d8cbb6, #46362c)
+  rust = light-dark(#a8401d, #ec8055)  pair=paper
+  gilt = light-dark(#a4833a, #c5a35a)
+  sand = light-dark(#c9b896, #69533f)
+  seal = light-dark(#a8401d, #b04520)
+  ink.on-seal = #ffffff  scheme=fixed
+  night = light-dark(#2a1712, #3a2a22)
+  ink.on-night = #efe7da  scheme=fixed
+  needle = #e2683c  scheme=fixed

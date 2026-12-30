@@ -1,0 +1,279 @@
+// A BookOrbit with one small EPUB: a cover without words, two chapters.
+answer fetch "http://localhost:3917/api/v1/libraries" with 200 []
+answer fetch "http://localhost:3917/api/v1/books/query" with 200 {"items":[{"id":7,"title":"Der kleine Test","authors":["Ada Beispiel"],"files":[{"id":70,"format":"epub","role":"primary","sizeBytes":1000}],"readingProgress":null,"readStatus":null,"hasCover":false,"coverVersion":null},{"id":8,"title":"Nur zum Hören","authors":[],"files":[{"id":80,"format":"m4b","role":"primary","sizeBytes":5}],"readingProgress":null,"readStatus":null,"hasCover":false,"coverVersion":null}],"total":2,"page":0,"size":200}
+answer fetch "http://localhost:3917/api/v1/epub/7/info" with 200 {"spine":[{"href":"cover.xhtml","linear":true},{"href":"a.xhtml","linear":true},{"href":"b.xhtml","linear":true}],"manifest":[{"href":"cover.xhtml","size":0},{"href":"a.xhtml","size":100},{"href":"b.xhtml","size":100}],"toc":{"label":"","children":[{"label":"Erstes Kapitel","href":"a.xhtml"},{"label":"Zweites Kapitel","href":"b.xhtml#zwei"}]}}
+answer fetch "http://localhost:3917/api/v1/epub/7/file/cover.xhtml" with 200 "<html xmlns='http://www.w3.org/1999/xhtml'><body><img src='x.jpg'/></body></html>"
+answer fetch "http://localhost:3917/api/v1/epub/7/file/x.jpg" with 404 {}
+answer fetch "http://localhost:3917/api/v1/epub/7/file/a.xhtml" with 200 "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>Eins zwei drei. Vier Verwandlung sechs.</p></body></html>"
+answer fetch "http://localhost:3917/api/v1/epub/7/file/b.xhtml" with 200 "<html xmlns='http://www.w3.org/1999/xhtml'><body><h2 id='zwei'>Kapitel</h2><p>Ende gut.</p></body></html>"
+answer fetch "http://localhost:3917/api/v1/reading-progress" method GET with 200 {"items":[]}
+answer fetch "http://localhost:3917/api/v1/reading-progress" method PUT with 200 {"results":[{"status":"saved","progress":null}]}
+
+test "a wrong key says so and keeps what was typed"
+  answer fetch "http://localhost:3917/api/v1/libraries" with 401 {}
+  type "url" "http://localhost:3917"
+  type "key" "bok_falsch"
+  tap "link"
+  clock data
+  expect text "link-note" == "BookOrbit akzeptiert den API-Key nicht."
+  expect state url == "http://localhost:3917"
+
+test "read from the shelf, pause, move by sentence and read to the end"
+  type "url" "http://localhost:3917"
+  type "key" "bok_test"
+  tap "link"
+  clock data
+  clock +10
+  clock data
+  expect text "shelf-note" == "1 EPUB"
+  tap "only-started"
+  clock data
+  expect tree missing "book-7"
+  tap "only-all"
+  clock data
+  expect tree missing "book-8"
+  tap "book-7"
+  clock settle
+  expect text "detail-title" == "Der kleine Test"
+  tap "start"
+  clock settle
+  clock +10
+  clock data
+  expect text "percent" == "0 %"
+  tap "play"
+  clock data
+  expect text "focal" == "i"
+  clock +700
+  tap "stage"
+  clock data
+  tap "next-sentence"
+  clock data
+  tap "next-sentence"
+  clock data
+  expect text "percent" == "50 %"
+  tap "back-sentence"
+  clock data
+  tap "play"
+  clock data
+  expect text "before" == "V"
+  clock +30000
+  expect text "ended" == "Zu Ende gelesen"
+
+test "the contents open a chapter"
+  type "url" "http://localhost:3917"
+  type "key" "bok_test"
+  tap "link"
+  clock data
+  clock +10
+  clock data
+  tap "book-7"
+  clock settle
+  tap "start"
+  clock settle
+  clock +10
+  clock data
+  expect text "chapter" == "Erstes Kapitel"
+  tap "open-contents"
+  clock data
+  clock settle
+  tap "heading-1"
+  clock settle
+  clock +10
+  clock data
+  expect text "percent" == "50 %"
+
+test "a book kept offline opens without the server"
+  type "url" "http://localhost:3917"
+  type "key" "bok_test"
+  tap "link"
+  clock data
+  clock +10
+  clock data
+  tap "book-7"
+  clock settle
+  tap "keep-offline"
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  expect text "saved" == "Offline verfügbar"
+  fail fetch "http://localhost:3917"
+  reload
+  clock +10
+  clock data
+  expect tree has "book-7"
+  tap "book-7"
+  clock settle
+  tap "start"
+  clock settle
+  clock +10
+  clock data
+  tap "play"
+  clock data
+  expect text "focal" == "i"
+
+test "the speed is set in steps and kept, and the page starts where a paragraph is tapped"
+  type "url" "http://localhost:3917"
+  type "key" "bok_test"
+  tap "link"
+  clock data
+  clock +10
+  clock data
+  tap "book-7"
+  clock settle
+  tap "start"
+  clock settle
+  clock +10
+  clock data
+  expect state wpm == 300
+  tap "tune"
+  clock +50
+  expect tree has "tuner"
+  expect state wpm == 300
+  tap "faster"
+  clock settle
+  clock +50
+  expect state wpm == 325
+  expect tree has "flash"
+  tap "tuned"
+  expect tree missing "tuner"
+  tap "mode-text"
+  clock data
+  expect tree has "passage"
+  tap "paragraph-0"
+  clock data
+  tap "play"
+  clock data
+  expect tree has "flash"
+  tap "stage"
+  clock data
+  tap "focus"
+  tap "play"
+  clock data
+  expect tree has "flash"
+  expect state focus == true
+  tap "stage"
+  clock data
+  expect tree missing "flash"
+
+test "words stop for a table and a picture, which can be skipped"
+  answer fetch "http://localhost:3917/api/v1/epub/7/file/a.xhtml" with 200 "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>Eins zwei.</p><figure><img src='x.jpg'/><figcaption>Ein Haus am See</figcaption></figure><table><tr><th>Ware</th><th>Preis</th></tr><tr><td>Brot</td><td>2 Mark</td></tr></table><p>Drei vier.</p></body></html>"
+  type "url" "http://localhost:3917"
+  type "key" "bok_test"
+  tap "link"
+  clock data
+  clock +10
+  clock data
+  tap "book-7"
+  clock settle
+  tap "start"
+  clock settle
+  clock +10
+  clock data
+  tap "play"
+  clock data
+  clock +3000
+  clock data
+  expect tree has "plate"
+  expect text "caption" == "Ein Haus am See"
+  expect tree missing "stage"
+  tap "onward"
+  expect tree has "figure-1-1"
+  expect tree missing "caption"
+  tap "onward"
+  clock +50
+  expect tree missing "plate"
+  expect tree has "stage"
+  expect text "before" == "D"
+  tap "stage"
+  clock data
+  tap "mode-text"
+  clock data
+  expect tree has "figure-1-0"
+  tap "paragraph-0"
+  clock data
+  tap "close"
+  clock settle
+  tap "back"
+  clock settle
+  tap "open-settings"
+  clock settle
+  tap "pictures-skip"
+  expect state pictures == "skip"
+
+test "books are fetched from the shelf one after the other"
+  answer fetch "http://localhost:3917/api/v1/books/query" with 200 {"items":[{"id":7,"title":"Der kleine Test","authors":["Ada Beispiel"],"files":[{"id":70,"format":"epub","role":"primary","sizeBytes":1000}],"readingProgress":null,"readStatus":null,"hasCover":false,"coverVersion":null},{"id":9,"title":"Der zweite Test","authors":[],"files":[{"id":90,"format":"epub","role":"primary","sizeBytes":1000}],"readingProgress":null,"readStatus":null,"hasCover":false,"coverVersion":null}],"total":2,"page":0,"size":200}
+  answer fetch "http://localhost:3917/api/v1/epub/9/info" with 200 {"spine":[{"href":"a.xhtml","linear":true}],"manifest":[{"href":"a.xhtml","size":100}],"toc":null}
+  answer fetch "http://localhost:3917/api/v1/epub/9/file/a.xhtml" with 200 "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>Noch eins.</p></body></html>"
+  type "url" "http://localhost:3917"
+  type "key" "bok_test"
+  tap "link"
+  clock data
+  clock +10
+  clock data
+  tap "keep-7"
+  expect tree has "stop-7"
+  tap "keep-9"
+  expect tree has "stop-9"
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  clock +60
+  clock data
+  expect tree has "kept-7"
+  expect tree has "kept-9"
